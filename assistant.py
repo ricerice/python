@@ -578,21 +578,168 @@ def num_to_read(num_str):
         if part > 0: result = convert_four_digits(part) + units[i] + result
     return result
 
+VOICE_OUTPUT_DEVICE_NAME = os.environ.get("VOICE_OUTPUT_DEVICE", "CABLE Input")
+_AUDIO_LOCK = threading.Lock()
+_LAST_RESOLVED_DEVICE_ID = None
+
+
+def resolve_output_device_id(name_substr: str = VOICE_OUTPUT_DEVICE_NAME):
+    """最新のデバイス一覧から、指定名に一致する出力デバイスIDを再取得する。"""
+    global _LAST_RESOLVED_DEVICE_ID
+    try:
+        devices = sd.query_devices()
+        hostapis = sd.query_hostapis()
+    except Exception as e:
+        print(f"⚠️ [Audio] デバイス一覧の取得に失敗しました: {e}")
+        return None
+
+    wasapi_ids = {
+        i for i, h in enumerate(hostapis)
+        if "WASAPI" in str(h.get("name", "")).upper()
+    }
+
+    needle = (name_substr or "").strip().lower()
+    candidates = []
+    for idx, dev in enumerate(devices):
+        if dev.get("max_output_channels", 0) <= 0:
+            continue
+        dev_name = str(dev.get("name", ""))
+        if needle and needle in dev_name.lower():
+            priority = 0 if dev.get("hostapi") in wasapi_ids else 1
+            candidates.append((priority, idx, dev_name))
+
+    if not candidates:
+        return None
+
+    candidates.sort(key=lambda x: (x[0], x[1]))
+    _, chosen_id, chosen_name = candidates[0]
+
+    if _LAST_RESOLVED_DEVICE_ID is not None and _LAST_RESOLVED_DEVICE_ID != chosen_id:
+        print(f"🔁 [Audio] 出力デバイスIDの変化を検知: {_LAST_RESOLVED_DEVICE_ID} -> {chosen_id} ({chosen_name})")
+
+    _LAST_RESOLVED_DEVICE_ID = chosen_id
+    return chosen_id
+
+
 def get_virtual_cable_device_id():
-    """システム内のオーディオデバイスから 'CABLE Input' のデバイスIDを探す"""
-    devices = sd.query_devices()
-    for i, dev in enumerate(devices):
-        if "CABLE Input" in dev['name'] and dev['max_output_channels'] > 0:
-            return i
-    return None
+    """互換性維持用：現在の 'CABLE Input'（または環境変数指定名）のデバイスIDを返す。"""
+    return resolve_output_device_id(VOICE_OUTPUT_DEVICE_NAME)
+
+
+def _get_device_default_samplerate(dev_id: int, fallback: int = 48000) -> int:
+    """対象デバイスの default_samplerate を安全に取得する。"""
+    try:
+        info = sd.query_devices(dev_id)
+        sr = info.get("default_samplerate")
+        if sr and float(sr) > 0:
+            return int(round(float(sr)))
+    except Exception:
+        pass
+    return int(fallback)
+
+
+def _resample_linear(samples: np.ndarray, src_sr: int, dst_sr: int) -> np.ndarray:
+    """外部ライブラリなしで線形補間リサンプリングを行う（未確認・音質劣化の可能性あり）。"""
+    arr = np.asarray(samples, dtype=np.float32)
+    if src_sr == dst_sr or arr.size == 0 or src_sr <= 0 or dst_sr <= 0:
+        return arr
+
+    duration = arr.shape[0] / float(src_sr)
+    dst_len = max(1, int(round(duration * dst_sr)))
+    src_x = np.linspace(0.0, 1.0, num=arr.shape[0], endpoint=False)
+    dst_x = np.linspace(0.0, 1.0, num=dst_len, endpoint=False)
+
+    if arr.ndim == 1:
+        return np.interp(dst_x, src_x, arr).astype(np.float32)
+
+    out = np.empty((dst_len, arr.shape[1]), dtype=np.float32)
+    for ch in range(arr.shape[1]):
+        out[:, ch] = np.interp(dst_x, src_x, arr[:, ch])
+    return out
+
+
+def _is_sample_rate_error(err: Exception) -> bool:
+    msg = str(err).lower()
+    return ("-9997" in msg) or ("invalid sample rate" in msg)
+
+
+VOICE_OUTPUT_TARGET_RATE = int(os.environ.get("VOICE_OUTPUT_RATE", "0"))  # 0ならデバイス既定レートを使用
+
+
+def _resolve_target_samplerate(dev_id: int | None, fallback: int = 48000) -> int:
+    """再生先に合わせるサンプルレートを決める。"""
+    if VOICE_OUTPUT_TARGET_RATE > 0:
+        return VOICE_OUTPUT_TARGET_RATE
+    if dev_id is not None:
+        return _get_device_default_samplerate(dev_id, fallback=fallback)
+    try:
+        default_info = sd.query_devices(kind="output")
+        sr = default_info.get("default_samplerate")
+        if sr and float(sr) > 0:
+            return int(round(float(sr)))
+    except Exception:
+        pass
+    return int(fallback)
+
+
+def _play_with_reconnect(data_np, samplerate: int, max_retries: int = 2) -> bool:
+    """ロック・名前再解決・事前リサンプリング・リトライ付きで再生する。"""
+    with _AUDIO_LOCK:
+        last_err = None
+        base_data = np.asarray(data_np, dtype=np.float32)
+        base_sr = int(samplerate)
+        converted_rates = set()
+
+        for attempt in range(1, max_retries + 1):
+            dev_id = resolve_output_device_id(VOICE_OUTPUT_DEVICE_NAME)
+            target_sr = _resolve_target_samplerate(dev_id, fallback=48000)
+
+            cur_data = base_data
+            cur_sr = base_sr
+            if base_sr != target_sr:
+                cur_data = _resample_linear(base_data, base_sr, target_sr)
+                cur_sr = target_sr
+                if target_sr not in converted_rates:
+                    print(f"🎚️ [Audio] 再生前にレートを統一: {base_sr}Hz -> {target_sr}Hz")
+                    converted_rates.add(target_sr)
+
+            if dev_id is None:
+                print(
+                    f"⚠️ [Audio] '{VOICE_OUTPUT_DEVICE_NAME}' が見つかりません "
+                    f"(試行 {attempt}/{max_retries})。デフォルト出力へフォールバックします。"
+                )
+                try:
+                    sd.stop()
+                    sd.play(cur_data, cur_sr, blocking=True)
+                    return True
+                except Exception as e:
+                    last_err = e
+                    time.sleep(0.25)
+                    continue
+
+            try:
+                sd.play(cur_data, cur_sr, device=dev_id, blocking=True)
+                return True
+            except Exception as e:
+                last_err = e
+                print(f"⚠️ [Audio] 再生エラー（dev={dev_id}, sr={cur_sr}, 試行 {attempt}/{max_retries}）: {e}")
+                try:
+                    sd.stop()
+                except Exception:
+                    pass
+                time.sleep(0.25)
+
+        print(f"❌ [Audio] 再接続に失敗したため今回の発話はスキップします: {last_err}")
+        return False
+
 
 def audio_player_worker():
     count = 0
-    target_device_id = get_virtual_cable_device_id()
-    if target_device_id is not None:
-        print(f"🎤 [音声出力固定] 仮想ケーブル (Device ID: {target_device_id}) に音声をルーティングします！")
+    initial_id = resolve_output_device_id(VOICE_OUTPUT_DEVICE_NAME)
+    if initial_id is not None:
+        print(f"🎤 [音声出力・動的解決] '{VOICE_OUTPUT_DEVICE_NAME}' (初期ID: {initial_id}) にルーティングします！")
     else:
-        print("⚠️ [警告] 'CABLE Input' が見つかりませんでした。デフォルトの出力デバイスを使用します。")
+        print(f"⚠️ [警告] '{VOICE_OUTPUT_DEVICE_NAME}' が見つかりませんでした。再生時に再検索します。")
 
     while True:
         item = audio_queue.get()
@@ -623,7 +770,7 @@ def audio_player_worker():
                 beat_duration_ms = duration_ms + (1500 if has_next else 300)
                 emit_avatar_beat("tsumugi", duration_ms=beat_duration_ms, min_interval=0.0)
 
-                sd.play(data_np, samplerate, device=target_device_id, blocking=True)
+                _play_with_reconnect(data_np, samplerate, max_retries=2)
             elif dtext:
                 emit_avatar_beat("tsumugi", duration_ms=2200, min_interval=0.0)
         except Exception as e:
@@ -712,21 +859,49 @@ def trigger_note_generation(game_title, current_game_data, recent_chats_str, is_
 # ==========================================
 # 💬 わんコメのログファイルを監視するスレッド（会話中ガード機能付き）
 # ==========================================
+COMMENT_COOLDOWN_SEC = float(os.environ.get("COMMENT_COOLDOWN_SEC", "25.0"))
+_last_comment_reply_ts = 0.0
+_COMMENT_SKIP_EXACT = {"888", "8888", "草", "ｗ", "ww", "www", "了解", "り", "乙", "おつ", "ok", "OK"}
+
+
+def _should_respond_to_comment(text: str, now_ts: float) -> bool:
+    """コメントを拾うかどうかを判定する。"""
+    t = (text or "").strip()
+    if not t or len(t) <= 1:
+        return False
+    if t.lower() in {s.lower() for s in _COMMENT_SKIP_EXACT}:
+        return False
+
+    # つむぎ呼びかけ・質問はクールダウンを無視して優先的に拾う
+    is_direct = any(w in t for w in WAKE_WORDS) or any(k in t for k in ("？", "?", "教えて", "どう思う"))
+    if is_direct:
+        return True
+
+    return (now_ts - _last_comment_reply_ts) >= COMMENT_COOLDOWN_SEC
+
+
 def tail_log_and_greet():
-    """わんコメのコメントログを監視し、会話中・スクショ応答中は待機する"""
+    """わんコメのコメントログを監視し、混雑時や会話中は無理に抱え込まず間引いて反応する。"""
+    global _last_comment_reply_ts, chat, audio_queue
+
     comments_dir = r"C:\Users\goodr\AppData\Roaming\onecomme\comments"
     print(f"👀 [コメント監視] わんコメのログディレクトリを監視中: {comments_dir}")
-    
+
     target_file = None
     while True:
         try:
             if os.path.exists(comments_dir):
-                log_files = [os.path.join(comments_dir, f) for f in os.listdir(comments_dir) if f.endswith('.log')]
+                log_files = [
+                    os.path.join(comments_dir, f)
+                    for f in os.listdir(comments_dir)
+                    if f.endswith(".log")
+                ]
                 if log_files:
                     target_file = max(log_files, key=os.path.getmtime)
                     break
             time.sleep(2.0)
-        except Exception: time.sleep(2.0)
+        except Exception:
+            time.sleep(2.0)
 
     print(f"📁 [コメント監視] 最新のログファイルを発見: {target_file}")
 
@@ -736,7 +911,11 @@ def tail_log_and_greet():
             while True:
                 line = f.readline()
                 if not line:
-                    current_log_files = [os.path.join(comments_dir, fn) for fn in os.listdir(comments_dir) if fn.endswith('.log')]
+                    current_log_files = [
+                        os.path.join(comments_dir, fn)
+                        for fn in os.listdir(comments_dir)
+                        if fn.endswith(".log")
+                    ]
                     if current_log_files:
                         latest_file = max(current_log_files, key=os.path.getmtime)
                         if latest_file != target_file:
@@ -747,10 +926,11 @@ def tail_log_and_greet():
                             continue
                     time.sleep(0.5)
                     continue
-                
+
                 line = line.strip()
-                if not line: continue
-                
+                if not line:
+                    continue
+
                 try:
                     log_data = json.loads(line)
                     inner_data = log_data.get("data", {})
@@ -760,34 +940,56 @@ def tail_log_and_greet():
                     else:
                         author = log_data.get("name", "名無しさん")
                         text = log_data.get("comment", log_data.get("text", ""))
-                    
-                    if not text: continue
-                    
-                    while is_in_active_conversation or is_mitemite_responding:
-                        time.sleep(1.0)
-                    
-                    with response_lock:
+
+                    if not text:
+                        continue
+
+                    # 会話中・スクショ中は待機して溜め込まず、テンポ優先でスキップ
+                    if is_in_active_conversation or is_mitemite_responding:
+                        continue
+
+                    now_ts = time.time()
+                    if not _should_respond_to_comment(text, now_ts):
+                        continue
+
+                    # 他スレッドの応答中なら待たずにスキップ
+                    if not response_lock.acquire(blocking=False):
+                        continue
+
+                    try:
                         if is_in_active_conversation or is_mitemite_responding:
                             continue
+
                         print(f"\n💬 [YouTube新着コメント反応] {author}: {text}")
-                        prompt = f"[配信コメント受信 - 投稿者: {author}]: {text}\n（※リスナーのコメントに対して、システム指示のルールに沿って、名前を呼んで短くフランクに返してください）"
-                        
-                        global chat, audio_queue
+                        prompt = (
+                            f"[配信コメント受信 - 投稿者: {author}]: {text}\n"
+                            "（※リスナーのコメントに対して、システム指示のルールに沿って短くフランクに返してください。"
+                            "無理に返さなくてよい相槌や流れのコメントなら 'ACK' とだけ返してください）"
+                        )
+
                         resp = chat.send_message(prompt)
                         add_token_usage(resp)
                         txt = (getattr(resp, "text", "") or "").strip()
-                        append_to_daily_full_log(f"[コメント - {author}]: {text}", txt, is_test_mode=IS_TEST_MODE)
+                        append_to_daily_full_log(
+                            f"[コメント - {author}]: {text}",
+                            txt if txt != "ACK" else "",
+                            is_test_mode=IS_TEST_MODE,
+                        )
                         save_history_and_trim(chat)
-                        
+
                         if txt and txt != "ACK":
+                            _last_comment_reply_ts = time.time()
                             print(f"\nつむぎ（コメント対応）:\n{txt}\n")
                             t = threading.Thread(target=audio_player_worker, daemon=True)
                             t.start()
                             process_and_enqueue_ai_text(txt)
                             audio_queue.join()
                             audio_queue.put(None)
-                        
-                except json.JSONDecodeError: continue
+                    finally:
+                        response_lock.release()
+
+                except json.JSONDecodeError:
+                    continue
                 except Exception as e:
                     print(f"⚠️ [コメント処理エラー]: {e}")
                     time.sleep(1.0)
