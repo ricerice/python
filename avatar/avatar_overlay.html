@@ -1,0 +1,146 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <title>Avatar Overlay</title>
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: transparent;
+    }
+    .stage {
+      position: relative;
+      width: 100vw;
+      height: 100vh;
+      overflow: hidden;
+    }
+    /* 外枠：上半身（顔〜胸元）が枠内に来るよう位置を決める */
+    .crop-wrap {
+      position: absolute;
+      left: 50%;
+      top: 0;
+      transform: translateX(-50%);
+      width: 100%;
+      height: 100%;
+    }
+    /* 内枠：ここだけヒョコヒョコ伸び縮みさせる */
+    .avatar-wrap {
+      position: relative;
+      width: 100%;
+      height: 100%;
+      transform-origin: 50% 85%;
+      will-change: transform;
+    }
+    .avatar-wrap img {
+      display: block;
+      position: absolute;
+      left: 50%;
+      /* 全身画像の上端を基準に、顔〜胸元が映るよう調整 */
+      top: -3%;
+      height: 210vh;
+      width: auto;
+      max-width: none;
+      transform: translateX(-50%);
+      user-select: none;
+      -webkit-user-drag: none;
+    }
+    .avatar-wrap.beat {
+      animation: hyoko 0.24s ease-out;
+    }
+    @keyframes hyoko {
+      0% {
+        transform: scale(1.0, 1.0) translateY(0);
+      }
+      35% {
+        transform: scale(1.05, 0.94) translateY(2px);
+      }
+      70% {
+        transform: scale(0.97, 1.04) translateY(-4px);
+      }
+      100% {
+        transform: scale(1.0, 1.0) translateY(0);
+      }
+    }
+  </style>
+</head>
+<body>
+  <div class="stage">
+    <div class="crop-wrap">
+      <div id="wrap" class="avatar-wrap">
+        <img id="avatar" src="" alt="avatar" />
+      </div>
+    </div>
+  </div>
+
+<script>
+    const params = new URLSearchParams(window.location.search);
+    // avatar_overlay_pois.html ではここを "pois" 固定のままにしてください
+    const speaker = (params.get("speaker") || "tsumugi").toLowerCase();
+
+    const FILE_MAP = {
+      tsumugi: "春日部つむぎ立ち絵_公式_v1.1.1.png",
+      pois: "音ポイス.png",
+    };
+
+    const imgEl = document.getElementById("avatar");
+    const wrapEl = document.getElementById("wrap");
+    imgEl.src = FILE_MAP[speaker] || FILE_MAP.tsumugi;
+
+    const BEAT_INTERVAL_MS = 300;
+    let activeUntil = 0;
+
+    function playOneBeat() {
+      wrapEl.classList.remove("beat");
+      void wrapEl.offsetWidth;
+      wrapEl.classList.add("beat");
+    }
+
+    function triggerBeat(durationMs = 2600) {
+      const now = Date.now();
+      const wasIdle = now >= activeUntil;
+      activeUntil = Math.max(activeUntil, now + durationMs);
+      if (wasIdle) {
+        playOneBeat();
+      }
+    }
+
+    // 一定間隔で監視し、activeUntil の間だけ連続でヒョコヒョコさせる
+    setInterval(() => {
+      if (Date.now() < activeUntil) {
+        playOneBeat();
+      }
+    }, BEAT_INTERVAL_MS);
+
+    // テスト用：クリックやスペースで連続揺れを確認
+    window.addEventListener("pointerdown", () => triggerBeat(2600));
+    window.addEventListener("keydown", (e) => {
+      if (e.code === "Space") triggerBeat(2600);
+    });
+
+    const BEAT_URL = `beat_${speaker}.json`;
+    let lastStamp = null;
+
+    async function pollBeat() {
+      try {
+        const res = await fetch(`${BEAT_URL}?t=${Date.now()}`, { cache: "no-store" });
+        if (res.ok) {
+          const data = await res.json();
+          if (data && data.ts && data.ts !== lastStamp) {
+            lastStamp = data.ts;
+            const dur = typeof data.duration_ms === "number" ? data.duration_ms : 2600;
+            triggerBeat(dur);
+          }
+        }
+      } catch (_) {}
+    }
+
+    if (window.location.protocol.startsWith("http")) {
+      setInterval(pollBeat, 80);
+    }
+  </script>
+</body>
+</html>
